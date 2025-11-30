@@ -1,7 +1,12 @@
 import torch
 import triton
 import triton.language as tl
+import logging
 from .environment import KernelConfig
+
+# Setup logging
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
 @triton.jit
 def matmul_kernel(
@@ -48,30 +53,32 @@ def matmul_kernel(
 
 class TritonOracle:
     def __init__(self):
-        # We no longer store M, N, K in init.
-        # We re-allocate tensors only if size changes drastically to save memory,
-        # but for simplicity here we allocate per benchmark or maintain a max buffer.
         self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
         
-        # Max buffer to avoid reallocation overhead
         if self.device.type == 'cuda':
             self.max_dim = 8192
-            # Pre-allocate max buffers to speed up "benchmarking" loop
-            # Note: In a real rigorous setting, you might want to re-alloc to measure accurate cache effects.
-            # Here we prioritize throughput for the RL loop.
-            self.a_buf = torch.randn((self.max_dim, self.max_dim), device='cuda', dtype=torch.float16)
-            self.b_buf = torch.randn((self.max_dim, self.max_dim), device='cuda', dtype=torch.float16)
-            self.c_buf = torch.empty((self.max_dim, self.max_dim), device='cuda', dtype=torch.float16)
+            # Allocating smaller buffers for debug/safety if OOM occurs often
+            try:
+                self.a_buf = torch.randn((self.max_dim, self.max_dim), device='cuda', dtype=torch.float16)
+                self.b_buf = torch.randn((self.max_dim, self.max_dim), device='cuda', dtype=torch.float16)
+                self.c_buf = torch.empty((self.max_dim, self.max_dim), device='cuda', dtype=torch.float16)
+            except torch.cuda.OutOfMemoryError:
+                logger.warning("Not enough GPU memory for max buffer. Allocating on demand (slower).")
+                self.a_buf = None
 
     def benchmark(self, config: KernelConfig, M: int, N: int, K: int):
         if self.device.type == 'cpu':
             return {'latency': 100.0, 'memory': 100.0, 'success': True}
 
         try:
-            # Slice the pre-allocated buffers
-            a = self.a_buf[:M, :K]
-            b = self.b_buf[:K, :N]
-            c = self.c_buf[:M, :N]
+            if self.a_buf is not None:
+                a = self.a_buf[:M, :K]
+                b = self.b_buf[:K, :N]
+                c = self.c_buf[:M, :N]
+            else:
+                a = torch.randn((M, K), device='cuda', dtype=torch.float16)
+                b = torch.randn((K, N), device='cuda', dtype=torch.float16)
+                c = torch.empty((M, N), device='cuda', dtype=torch.float16)
 
             grid = lambda META: (
                 triton.cdiv(M, META['BLOCK_M']) * triton.cdiv(N, META['BLOCK_N']), 
@@ -93,23 +100,29 @@ class TritonOracle:
                     num_stages=config.num_stages
                 )
 
-            # Benchmark (Auto-warmup included in do_bench)
+            # Benchmark
+            # FIX: Robustly handle return type (float or list)
             ms = triton.testing.do_bench(run_kernel, warmup=5, rep=20, quantiles=[0.5])
-            latency = ms[0]
             
-            # Memory score: Size of workspace + estimated SRAM pressure
-            # We want to minimize memory bandwidth usage -> maximize reuse
-            # Proxy metric: (M*K + K*N) reads for M*N writes. 
-            # A rough hardware efficiency metric for the reward:
-            # Latency is the primary real-world metric.
+            if isinstance(ms, float):
+                latency = ms
+            elif isinstance(ms, list) or isinstance(ms, tuple):
+                latency = ms[0]
+            else:
+                logger.warning(f"Unexpected return type from do_bench: {type(ms)}")
+                latency = float(ms) # Try casting
+
+            # Memory score proxy
+            memory_score = (M*K + K*N) * 2 / (1024**2)
             
             return {
                 'latency': latency,
-                'memory': (M*K + K*N) * 2 / (1024**2), # MB of data moved (simplistic)
+                'memory': memory_score,
                 'success': True
             }
 
         except Exception as e:
+            logger.error(f"Benchmark failed for {config}: {e}")
             return {
                 'latency': float('inf'), 
                 'memory': float('inf'), 

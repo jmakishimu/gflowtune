@@ -4,36 +4,36 @@ import torch.optim as optim
 import pandas as pd
 import numpy as np
 
-class MLP(nn.Module):
-    def __init__(self, input_dim, hidden_dim=256):
+class ProbabilisticMLP(nn.Module):
+    def __init__(self, input_dim, hidden_dim=512, output_dim=4):
         super().__init__()
-        self.net = nn.Sequential(
+        self.backbone = nn.Sequential(
             nn.Linear(input_dim, hidden_dim),
-            nn.SiLU(), # Swish is often better for regression
+            nn.SiLU(),
             nn.LayerNorm(hidden_dim),
             nn.Dropout(0.1),
             nn.Linear(hidden_dim, hidden_dim),
-            nn.SiLU(),
-            nn.Linear(hidden_dim, 2)  # [Latency, Memory]
+            nn.SiLU()
         )
+        self.head = nn.Linear(hidden_dim, output_dim) 
         
     def forward(self, x):
-        return self.net(x)
+        feat = self.backbone(x)
+        return self.head(feat)
 
 class ProxyModel:
-    def __init__(self, device='cuda'):
+    def __init__(self, device='cuda', uncertainty_mode=False):
         self.device = torch.device(device if torch.cuda.is_available() else 'cpu')
+        self.uncertainty_mode = uncertainty_mode
+        self.input_dim = 10
+        out_dim = 4 if uncertainty_mode else 2
         
-        # INPUTS: 7 Kernel Params + 3 Context Params (M, N, K) = 10
-        self.input_dim = 7 + 3 
-        self.model = MLP(input_dim=self.input_dim, hidden_dim=512).to(self.device)
-        
-        self.optimizer = optim.AdamW(self.model.parameters(), lr=5e-4, weight_decay=1e-3)
-        self.criterion = nn.MSELoss()
-        
+        self.model = ProbabilisticMLP(input_dim=self.input_dim, output_dim=out_dim).to(self.device)
+        self.optimizer = optim.AdamW(self.model.parameters(), lr=1e-3, weight_decay=1e-3)
+        self.is_fitted = False
+
         self.mean_x = None; self.std_x = None
         self.mean_y = None; self.std_y = None
-        self.is_fitted = False
 
     def _normalize(self, x, mean, std):
         return (x - mean) / (std + 1e-6)
@@ -45,21 +45,16 @@ class ProxyModel:
         df_clean = df[df['success'] == True].copy()
         if len(df_clean) < 10: return 
         
-        # Context + Params
         context_cols = ['M', 'N', 'K']
         param_cols = ['BLOCK_M', 'BLOCK_N', 'BLOCK_K', 'num_warps', 'num_stages', 'split_k', 'group_size_m']
         
         X_numpy = df_clean[param_cols + context_cols].values.astype(np.float32)
-        
-        # Log-transform targets to handle large dynamic range (0.1ms to 100ms)
-        # This makes training much more stable for latency
         y_raw = df_clean[['latency', 'memory']].values.astype(np.float32)
         y_numpy = np.log1p(y_raw)
         
         X = torch.tensor(X_numpy, device=self.device)
         y = torch.tensor(y_numpy, device=self.device)
         
-        # Update stats
         self.mean_x = X.mean(dim=0); self.std_x = X.std(dim=0)
         self.mean_y = y.mean(dim=0); self.std_y = y.std(dim=0)
         
@@ -69,29 +64,50 @@ class ProxyModel:
         self.model.train()
         for _ in range(epochs):
             self.optimizer.zero_grad()
-            preds = self.model(X_norm)
-            loss = self.criterion(preds, y_norm)
+            out = self.model(X_norm)
+            
+            if self.uncertainty_mode:
+                mu = out[:, [0, 2]]
+                log_var = out[:, [1, 3]]
+                # FIX 1: Clamp log_var to prevent numerical instability during training
+                log_var = torch.clamp(log_var, min=-10.0, max=10.0)
+                precision = torch.exp(-log_var)
+                loss = torch.mean(0.5 * (log_var + (y_norm - mu)**2 * precision))
+            else:
+                loss = nn.functional.mse_loss(out, y_norm)
+
             loss.backward()
+            # FIX 2: Clip Gradients
+            torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
             self.optimizer.step()
         self.is_fitted = True
 
-    def predict_tensor(self, config_tensor: torch.Tensor, context_tensor: torch.Tensor):
-        """
-        config_tensor: [Batch, 7]
-        context_tensor: [Batch, 3] (M, N, K)
-        """
+    def predict_with_uncertainty(self, config_tensor, context_tensor):
         if not self.is_fitted:
-            # Return random high values if not fitted
-            return torch.rand((config_tensor.shape[0], 2), device=self.device) * 10.0
+            batch = config_tensor.shape[0]
+            return (torch.ones(batch, 2, device=self.device) * 10, 
+                    torch.ones(batch, 2, device=self.device) * 5)
         
         self.model.eval()
         with torch.no_grad():
             x_in = torch.cat([config_tensor, context_tensor], dim=1)
             x_norm = self._normalize(x_in, self.mean_x, self.std_x)
+            out = self.model(x_norm)
             
-            preds_norm = self.model(x_norm)
-            preds_log = self._denormalize(preds_norm, self.mean_y, self.std_y)
+            if self.uncertainty_mode:
+                mu_norm = out[:, [0, 2]]
+                log_var_norm = out[:, [1, 3]]
+                # FIX 3: Clamp log_var during inference to prevent exploding sigma
+                log_var_norm = torch.clamp(log_var_norm, max=5.0) 
+                sigma_norm = torch.exp(0.5 * log_var_norm)
+            else:
+                mu_norm = out
+                sigma_norm = torch.zeros_like(mu_norm)
             
-            # Inverse Log transform
-            preds = torch.expm1(preds_log)
-            return torch.clamp(preds, min=0.01)
+            mu_log = self._denormalize(mu_norm, self.mean_y, self.std_y)
+            mu = torch.expm1(mu_log)
+            
+            sigma_log = sigma_norm * self.std_y
+            sigma = mu * sigma_log 
+            
+            return mu, sigma
