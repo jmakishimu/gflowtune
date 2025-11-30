@@ -5,15 +5,15 @@ import pandas as pd
 import numpy as np
 
 class MLP(nn.Module):
-    def __init__(self, input_dim, hidden_dim=64):
+    def __init__(self, input_dim, hidden_dim=256):
         super().__init__()
         self.net = nn.Sequential(
             nn.Linear(input_dim, hidden_dim),
-            nn.ReLU(),
+            nn.SiLU(), # Swish is often better for regression
             nn.LayerNorm(hidden_dim),
             nn.Dropout(0.1),
             nn.Linear(hidden_dim, hidden_dim),
-            nn.ReLU(),
+            nn.SiLU(),
             nn.Linear(hidden_dim, 2)  # [Latency, Memory]
         )
         
@@ -23,9 +23,12 @@ class MLP(nn.Module):
 class ProxyModel:
     def __init__(self, device='cuda'):
         self.device = torch.device(device if torch.cuda.is_available() else 'cpu')
-        # 7 inputs: BM, BN, BK, Warps, Stages, SplitK, GroupSize
-        self.model = MLP(input_dim=7, hidden_dim=256).to(self.device)
-        self.optimizer = optim.Adam(self.model.parameters(), lr=1e-3, weight_decay=1e-4)
+        
+        # INPUTS: 7 Kernel Params + 3 Context Params (M, N, K) = 10
+        self.input_dim = 7 + 3 
+        self.model = MLP(input_dim=self.input_dim, hidden_dim=512).to(self.device)
+        
+        self.optimizer = optim.AdamW(self.model.parameters(), lr=5e-4, weight_decay=1e-3)
         self.criterion = nn.MSELoss()
         
         self.mean_x = None; self.std_x = None
@@ -42,13 +45,21 @@ class ProxyModel:
         df_clean = df[df['success'] == True].copy()
         if len(df_clean) < 10: return 
         
-        cols = ['BLOCK_M', 'BLOCK_N', 'BLOCK_K', 'num_warps', 'num_stages', 'split_k', 'group_size_m']
-        X_numpy = df_clean[cols].values.astype(np.float32)
-        y_numpy = df_clean[['latency', 'memory']].values.astype(np.float32)
+        # Context + Params
+        context_cols = ['M', 'N', 'K']
+        param_cols = ['BLOCK_M', 'BLOCK_N', 'BLOCK_K', 'num_warps', 'num_stages', 'split_k', 'group_size_m']
+        
+        X_numpy = df_clean[param_cols + context_cols].values.astype(np.float32)
+        
+        # Log-transform targets to handle large dynamic range (0.1ms to 100ms)
+        # This makes training much more stable for latency
+        y_raw = df_clean[['latency', 'memory']].values.astype(np.float32)
+        y_numpy = np.log1p(y_raw)
         
         X = torch.tensor(X_numpy, device=self.device)
         y = torch.tensor(y_numpy, device=self.device)
         
+        # Update stats
         self.mean_x = X.mean(dim=0); self.std_x = X.std(dim=0)
         self.mean_y = y.mean(dim=0); self.std_y = y.std(dim=0)
         
@@ -64,20 +75,23 @@ class ProxyModel:
             self.optimizer.step()
         self.is_fitted = True
 
-    def predict_tensor(self, x_tensor: torch.Tensor):
-        """Input: GPU Tensor [Batch, 7]. Output: GPU Tensor [Batch, 2]"""
+    def predict_tensor(self, config_tensor: torch.Tensor, context_tensor: torch.Tensor):
+        """
+        config_tensor: [Batch, 7]
+        context_tensor: [Batch, 3] (M, N, K)
+        """
         if not self.is_fitted:
-            return torch.rand((x_tensor.shape[0], 2), device=self.device) * 100
+            # Return random high values if not fitted
+            return torch.rand((config_tensor.shape[0], 2), device=self.device) * 10.0
         
         self.model.eval()
         with torch.no_grad():
-            X_norm = self._normalize(x_tensor, self.mean_x, self.std_x)
-            preds_norm = self.model(X_norm)
-            preds = self._denormalize(preds_norm, self.mean_y, self.std_y)
-            return torch.clamp(preds, min=0.1)
-
-    def predict(self, configs_df: pd.DataFrame):
-        cols = ['BLOCK_M', 'BLOCK_N', 'BLOCK_K', 'num_warps', 'num_stages', 'split_k', 'group_size_m']
-        X_numpy = configs_df[cols].values.astype(np.float32)
-        X = torch.tensor(X_numpy, device=self.device)
-        return self.predict_tensor(X).cpu().numpy()
+            x_in = torch.cat([config_tensor, context_tensor], dim=1)
+            x_norm = self._normalize(x_in, self.mean_x, self.std_x)
+            
+            preds_norm = self.model(x_norm)
+            preds_log = self._denormalize(preds_norm, self.mean_y, self.std_y)
+            
+            # Inverse Log transform
+            preds = torch.expm1(preds_log)
+            return torch.clamp(preds, min=0.01)

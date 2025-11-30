@@ -1,7 +1,6 @@
 import torch
 import triton
 import triton.language as tl
-import time
 from .environment import KernelConfig
 
 @triton.jit
@@ -48,36 +47,44 @@ def matmul_kernel(
     tl.store(c_ptrs, c, mask=c_mask)
 
 class TritonOracle:
-    def __init__(self, M=4096, N=4096, K=4096):
-        self.M, self.N, self.K = M, N, K
-        if torch.cuda.is_available():
-            self.device = torch.device('cuda')
-            self.a = torch.randn((M, K), device='cuda', dtype=torch.float16)
-            self.b = torch.randn((K, N), device='cuda', dtype=torch.float16)
-            self.c = torch.empty((M, N), device='cuda', dtype=torch.float16)
-        else:
-            self.device = torch.device('cpu')
+    def __init__(self):
+        # We no longer store M, N, K in init.
+        # We re-allocate tensors only if size changes drastically to save memory,
+        # but for simplicity here we allocate per benchmark or maintain a max buffer.
+        self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        
+        # Max buffer to avoid reallocation overhead
+        if self.device.type == 'cuda':
+            self.max_dim = 8192
+            # Pre-allocate max buffers to speed up "benchmarking" loop
+            # Note: In a real rigorous setting, you might want to re-alloc to measure accurate cache effects.
+            # Here we prioritize throughput for the RL loop.
+            self.a_buf = torch.randn((self.max_dim, self.max_dim), device='cuda', dtype=torch.float16)
+            self.b_buf = torch.randn((self.max_dim, self.max_dim), device='cuda', dtype=torch.float16)
+            self.c_buf = torch.empty((self.max_dim, self.max_dim), device='cuda', dtype=torch.float16)
 
-    def benchmark(self, config: KernelConfig):
+    def benchmark(self, config: KernelConfig, M: int, N: int, K: int):
         if self.device.type == 'cpu':
             return {'latency': 100.0, 'memory': 100.0, 'success': True}
 
         try:
-            # We treat split_k as the Z-dimension in the grid.
-            # While the kernel doesn't do the atomic reduction (logic is same as split_k=1),
-            # this simulates the scheduling overhead and occupancy of running split_k blocks.
+            # Slice the pre-allocated buffers
+            a = self.a_buf[:M, :K]
+            b = self.b_buf[:K, :N]
+            c = self.c_buf[:M, :N]
+
             grid = lambda META: (
-                triton.cdiv(self.M, META['BLOCK_M']) * triton.cdiv(self.N, META['BLOCK_N']), 
+                triton.cdiv(M, META['BLOCK_M']) * triton.cdiv(N, META['BLOCK_N']), 
                 config.split_k 
             )
             
             def run_kernel():
                 matmul_kernel[grid](
-                    self.a, self.b, self.c,
-                    self.M, self.N, self.K,
-                    self.a.stride(0), self.a.stride(1),
-                    self.b.stride(0), self.b.stride(1),
-                    self.c.stride(0), self.c.stride(1),
+                    a, b, c,
+                    M, N, K,
+                    a.stride(0), a.stride(1),
+                    b.stride(0), b.stride(1),
+                    c.stride(0), c.stride(1),
                     BLOCK_M=config.BLOCK_M, 
                     BLOCK_N=config.BLOCK_N, 
                     BLOCK_K=config.BLOCK_K,
@@ -86,15 +93,19 @@ class TritonOracle:
                     num_stages=config.num_stages
                 )
 
-            ms = triton.testing.do_bench(run_kernel, warmup=10, rep=50, quantiles=[0.5])
+            # Benchmark (Auto-warmup included in do_bench)
+            ms = triton.testing.do_bench(run_kernel, warmup=5, rep=20, quantiles=[0.5])
             latency = ms[0]
             
-            # Memory score estimation
-            memory_score = (config.BLOCK_M * config.BLOCK_K + config.BLOCK_K * config.BLOCK_N) * config.num_stages * 2 / (1024**2) 
+            # Memory score: Size of workspace + estimated SRAM pressure
+            # We want to minimize memory bandwidth usage -> maximize reuse
+            # Proxy metric: (M*K + K*N) reads for M*N writes. 
+            # A rough hardware efficiency metric for the reward:
+            # Latency is the primary real-world metric.
             
             return {
                 'latency': latency,
-                'memory': memory_score,
+                'memory': (M*K + K*N) * 2 / (1024**2), # MB of data moved (simplistic)
                 'success': True
             }
 
