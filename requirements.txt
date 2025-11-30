@@ -1,0 +1,10 @@
+#pip install --pre torch torchvision torchaudio --index-url https://download.pytorch.org/whl/nightly/cu128
+triton>=2.1.0
+numpy
+pandas
+scikit-learn
+xgboost
+tqdm
+matplotlib
+seaborn
+pytest
